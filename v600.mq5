@@ -1,20 +1,20 @@
 //+------------------------------------------------------------------+
-//|                                Hedge_Colheita_300_EsperaVoltar.mq5|
+//|                                 Hedge_Colheita_BTC_Fluido_V130.mq5|
 //|                                           Engenheiro Chefe QG    |
 //+------------------------------------------------------------------+
 #property copyright "Engenheiro Chefe QG - 2026"
-#property version   "1.20"
+#property version   "1.30"
 #property strict
 
 #include <Trade\Trade.mqh>
 CTrade trade;
 
 //====================================================================
-// PAINEL CONFIGURÁVEL (ABRE HEDGE -> COLHE VENCEDOR -> ESPERA VOLTAR)
+// PAINEL CONFIGURÁVEL (CALIBRADO P/ GIRO FLUIDO NO BTCUSD - 6:1)
 //====================================================================
-input double InpLotSize           = 0.01;  // Lote fixo em cada ponta do Hedge
-input int    InpAlvoColheitaPts   = 300;   // Pontos para fechar o vencedor e esperar voltar (300)
-input double InpLucroLiquidoCiclo = 1.00;  // Fecha a perna restante ao bater esse lucro líquido (US$)
+input double InpLotSize           = 0.01;  // Lote fixo em cada ponta (0.01 ou 0.02)
+input int    InpAlvoColheitaPts   = 30000; // 30.000 pts no BTCUSD (= US$ 3,00 no lote 0.01)
+input double InpLucroLiquidoCiclo = 0.50;  // Fecha no azul ao bater +US$ 0,50 (use 1.00 se lote 0.02)
 input double InpStopMaxCicloUSD   = 30.00; // Stop Loss máximo de emergência do ciclo (US$)
 input bool   InpBloquearFDS       = true;  // Bloquear Sábado e Domingo
 input int    InpHoraInicioSegunda = 14;    // Início Segunda (14h MT5 = 09h00 Brasil)
@@ -29,7 +29,7 @@ int OnInit()
   {
    trade.SetExpertMagicNumber(magic);
    ResetarCiclo();
-   Print("🔌 [QG-MQL5] Hedge Colheita & Espera Voltar V1.20 Ativado!");
+   Print("🔌 [QG-MQL5] Hedge Colheita BTC Fluido V1.30 Ativado!");
    return(INIT_SUCCEEDED);
   }
 
@@ -176,7 +176,7 @@ void OnTick()
      }
 
    string status = !ja_colheu_vencedor ? "VIGIANDO ALVO P/ COLHER O VENCEDOR" : "⏳ VENCEDOR COLHIDO! ESPERANDO PREÇO VOLTAR P/ FECHAR NO AZUL";
-   Comment("🟢 [HEDGE COLHE & ESPERA VOLTAR V1.20]\n",
+   Comment("🟢 [HEDGE COLHE BTC FLUIDO V1.30]\n",
            "Status: ", status, "\n",
            "Lote: ", InpLotSize, " | Alvo Colheita: ", InpAlvoColheitaPts, " pts\n",
            "Lucro Já Colhido: US$ ", DoubleToString(lucro_ja_colhido, 2), " | Perna Restante: US$ ", DoubleToString(flutuante_aberto, 2), "\n",
