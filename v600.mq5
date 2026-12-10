@@ -1,192 +1,191 @@
 //+------------------------------------------------------------------+
-//|                                 Hedge_Colheita_BTC_Fluido_V130.mq5|
+//|                             Sniper_Velas_Internas_Blindado.mq5   |
 //|                                           Engenheiro Chefe QG    |
 //+------------------------------------------------------------------+
 #property copyright "Engenheiro Chefe QG - 2026"
-#property version   "1.30"
+#property version   "2010.00"
 #property strict
 
 #include <Trade\Trade.mqh>
 CTrade trade;
 
 //====================================================================
-// PAINEL CONFIGURÁVEL (CALIBRADO P/ GIRO FLUIDO NO BTCUSD - 6:1)
+// PARÂMETROS CONFIGURÁVEIS (INÍCIO SINCRONIZADO NA VIRADA DO H6)
 //====================================================================
-input double InpLotSize           = 0.01;  // Lote fixo em cada ponta (0.01 ou 0.02)
-input int    InpAlvoColheitaPts   = 30000; // 30.000 pts no BTCUSD (= US$ 3,00 no lote 0.01)
-input double InpLucroLiquidoCiclo = 0.50;  // Fecha no azul ao bater +US$ 0,50 (use 1.00 se lote 0.02)
-input double InpStopMaxCicloUSD   = 30.00; // Stop Loss máximo de emergência do ciclo (US$)
-input bool   InpBloquearFDS       = true;  // Bloquear Sábado e Domingo
-input int    InpHoraInicioSegunda = 14;    // Início Segunda (14h MT5 = 09h00 Brasil)
-input int    InpHoraFimSexta      = 22;    // Bloqueio Sexta (22h MT5 = 17h00 Brasil)
+input group      "--- GESTÃO FINANCEIRA E DE ORDENS ---"
+input double     InpLotSize            = 0.01;       // Lote fixo em todas as ordens
+input int        InpMaxOrdens          = 8;          // Máximo de ordens abertas (fecha tudo ao atingir)
+input double     InpTargetProfitUSD    = 10.00;      // Meta de lucro líquido por ciclo (US$)
+input double     InpMaxLossUSD         = 10.00;      // Stop Loss máximo por ciclo H6 (US$)
 
-ulong    magic = 20261206;
-double   lucro_ja_colhido   = 0.0;
-bool     ja_colheu_vencedor = false;
-datetime ultima_tentativa   = 0;
+input group      "--- BLINDAGEM DE MERCADO ---"
+input int        InpMaxSpread          = 2500;       // Spread máximo permitido (pontos)
+input bool       InpBloquearFDS        = true;       // Bloquear Sábado e Domingo
+input int        InpHoraInicioSegunda  = 14;         // Hora de liberação na Segunda (Servidor)
+input int        InpHoraFimSexta       = 23;         // Hora de bloqueio na Sexta (Servidor)
+input bool       InpZerarNaSexta       = true;       // Fechar tudo na Sexta no horário limite
 
-int OnInit()
-  {
-   trade.SetExpertMagicNumber(magic);
-   ResetarCiclo();
-   Print("🔌 [QG-MQL5] Hedge Colheita BTC Fluido V1.30 Ativado!");
-   return(INIT_SUCCEEDED);
+ulong    magic = 20261026;
+datetime barra_viva_interna;
+datetime bloco_6h_vante;
+bool     ciclo_encerrado_neste_bloco = true;
+
+//+------------------------------------------------------------------+
+//| Inicialização do Robô (Nasce travado até o próximo candle H6)    |
+//+------------------------------------------------------------------+
+int OnInit() 
+  { 
+   trade.SetExpertMagicNumber(magic); 
+   barra_viva_interna = 0;
+   
+   // Registra o bloco H6 atual e trava até nascer a PRÓXIMA vela de 6 horas!
+   bloco_6h_vante = iTime(_Symbol, PERIOD_H6, 0);
+   ciclo_encerrado_neste_bloco = true;
+   
+   Print("⏳ [QG-MQL5] Sniper V2010 em modo de espera! Aguardando abertura do próximo candle H6 para iniciar!");
+   return(INIT_SUCCEEDED); 
   }
 
-void ResetarCiclo()
-  {
-   lucro_ja_colhido   = 0.0;
-   ja_colheu_vencedor = false;
-  }
-
+//+------------------------------------------------------------------+
+//| Função Principal a cada Tique                                    |
+//+------------------------------------------------------------------+
 void OnTick()
   {
-   MqlDateTime t;
-   TimeCurrent(t);
-
-   // Encerramento forçado na Sexta-feira à noite
-   if(t.day_of_week == 5 && t.hour >= InpHoraFimSexta)
+   datetime hora_bloco_6h_atual = iTime(_Symbol, PERIOD_H6, 0);
+   datetime hora_vela_atual     = iTime(_Symbol, PERIOD_CURRENT, 0);
+   
+   //====================================================================
+   // ETAPA 1: VIRADA DE 6 HORAS -> DESTRAVA AUTOMATICAMENTE O NOVO CICLO
+   //====================================================================
+   if(bloco_6h_vante != hora_bloco_6h_atual)
      {
-      FecharTudo();
-      ResetarCiclo();
-      Comment("⏸️ [PAUSA SEXTA À NOITE]\nCiclo encerrado para o fim de semana.");
-      return;
+      bloco_6h_vante = hora_bloco_6h_atual;
+      ciclo_encerrado_neste_bloco = false;
+      Print("🚀 [VIRADA H6 CONFIRMADA] Novo candle de 6 horas nasceu! Gatilhos liberados!");
      }
-
-   // Bloqueio de Fim de Semana e Segunda até o horário configurado
-   if((InpBloquearFDS && (t.day_of_week == 0 || t.day_of_week == 6)) ||
-      (t.day_of_week == 1 && t.hour < InpHoraInicioSegunda))
-     {
-      Comment("⏸️ [AGUARDANDO ABERTURA SEGUNDA]\nPregão liberado segunda a partir das ", InpHoraInicioSegunda, "h servidor.");
-      return;
-     }
-
-   // Varre as posições abertas do ciclo
-   ulong ticket_buy = 0, ticket_sell = 0;
-   double open_buy = 0, open_sell = 0;
-   double flutuante_aberto = 0.0;
-   int total_vivas = 0;
-
+   
+   //====================================================================
+   // ETAPA 2: AUDITORIA DE META (US$ 10), TETO DE 8 ORDENS E STOP US$ 10
+   //====================================================================
+   double lucro_total_ciclo = 0;
+   int total_ordens_ativas = 0;
+   
    for(int i=PositionsTotal()-1; i>=0; i--)
      {
       if(PositionGetSymbol(i) == _Symbol && PositionGetInteger(POSITION_MAGIC) == magic)
         {
-         total_vivas++;
-         flutuante_aberto += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
-         if(PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY)
-           {
-            ticket_buy = PositionGetInteger(POSITION_TICKET);
-            open_buy   = PositionGetDouble(POSITION_PRICE_OPEN);
-           }
-         else
-           {
-            ticket_sell = PositionGetInteger(POSITION_TICKET);
-            open_sell   = PositionGetDouble(POSITION_PRICE_OPEN);
-           }
+         lucro_total_ciclo += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
+         total_ordens_ativas++;
+        }
+     }
+     
+   // Fechamento forçado na Sexta-feira à noite
+   MqlDateTime tempo;
+   TimeCurrent(tempo);
+   if(InpZerarNaSexta && tempo.day_of_week == 5 && tempo.hour >= InpHoraFimSexta && total_ordens_ativas > 0)
+     {
+      Print("[SEXTA-FEIRA] Horário limite atingido. Zerando posições para o fim de semana.");
+      FecharTodasPosicoes();
+      ciclo_encerrado_neste_bloco = true;
+      return;
+     }
+
+   // Verifica Meta de Lucro, Máximo de 8 Ordens ou Stop Loss de US$ 10
+   if(total_ordens_ativas > 0 && !ciclo_encerrado_neste_bloco)
+     {
+      if(lucro_total_ciclo >= InpTargetProfitUSD)
+        {
+         Print("[META ATINGIDA] Lucro líquido de US$ ", DoubleToString(lucro_total_ciclo, 2), "! Retomando no próximo H6.");
+         FecharTodasPosicoes();
+         ciclo_encerrado_neste_bloco = true;
+         return;
+        }
+      else if(total_ordens_ativas >= InpMaxOrdens)
+        {
+         Print("[TETO ATINGIDO] Limite máximo de ", InpMaxOrdens, " ordens simultâneas! Retomando no próximo H6.");
+         FecharTodasPosicoes();
+         ciclo_encerrado_neste_bloco = true;
+         return;
+        }
+      else if(lucro_total_ciclo <= -MathAbs(InpMaxLossUSD))
+        {
+         Print("[STOP LOSS CICLO] Perda de US$ ", DoubleToString(lucro_total_ciclo, 2), ". Retornando automaticamente no próximo H6!");
+         FecharTodasPosicoes();
+         ciclo_encerrado_neste_bloco = true;
+         return;
         }
      }
 
-   double saldo_ciclo = lucro_ja_colhido + flutuante_aberto;
+   //====================================================================
+   // ETAPA 3: FILTROS DE SEGURANÇA (HORÁRIO E SPREAD)
+   //====================================================================
+   if(!HorarioPermitido()) return;
+   
+   long spread_atual = SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
+   if(spread_atual > InpMaxSpread) return;
 
    //====================================================================
-   // ETAPA 0: PROTEÇÃO DE EMERGÊNCIA (STOP LOSS MÁXIMO DO CICLO)
+   // ETAPA 4: GATILHOS 2/10 NAS VELAS INTERNAS (COM LOTE FIXO)
    //====================================================================
-   if(total_vivas > 0 && saldo_ciclo <= -MathAbs(InpStopMaxCicloUSD))
+   if(!ciclo_encerrado_neste_bloco && barra_viva_interna != hora_vela_atual)
      {
-      Print("🛑 [STOP EMERGÊNCIA] Ciclo atingiu perda máxima de US$ ", DoubleToString(saldo_ciclo, 2));
-      FecharTudo();
-      ResetarCiclo();
-      ultima_tentativa = TimeCurrent();
-      return;
-     }
-
-   //====================================================================
-   // ETAPA 1: JÁ COLHEU O VENCEDOR E ESPEROU VOLTAR -> FECHA TUDO NO LUCRO!
-   //====================================================================
-   if(ja_colheu_vencedor && total_vivas > 0 && saldo_ciclo >= InpLucroLiquidoCiclo)
-     {
-      Print("💰 [RETORNO CONCLUÍDO!] Lucro Líquido do Ciclo: US$ ", DoubleToString(saldo_ciclo, 2));
-      FecharTudo();
-      ResetarCiclo();
-      ultima_tentativa = TimeCurrent();
-      return;
-     }
-
-   double ask  = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-   double bid  = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-   double alvo = InpAlvoColheitaPts * _Point;
-
-   //====================================================================
-   // ETAPA 2: TELA ZERADA -> ABRE HEDGE INICIAL COM TRAVA ANTI-METRALHADORA (30s)
-   //====================================================================
-   if(total_vivas == 0 && (TimeCurrent() - ultima_tentativa) >= 30)
-     {
-      ultima_tentativa = TimeCurrent();
-      ResetarCiclo();
+      double maxima_anterior_interna = iHigh(_Symbol, PERIOD_CURRENT, 1);
+      double minima_anterior_interna = iLow(_Symbol, PERIOD_CURRENT, 1);
+      double tamanho_candle          = maxima_anterior_interna - minima_anterior_interna;
       
-      double margem_req = 0;
-      if(OrderCalcMargin(ORDER_TYPE_BUY, _Symbol, InpLotSize, ask, margem_req))
+      if(tamanho_candle <= 0) return;
+      
+      double dois_decimos   = (tamanho_candle / 10.0) * 2.0;
+      double gatilho_compra = maxima_anterior_interna - dois_decimos;
+      double gatilho_venda  = minima_anterior_interna + dois_decimos;
+      
+      double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+      double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+      
+      if(ask >= gatilho_compra)
         {
-         if(AccountInfoDouble(ACCOUNT_MARGIN_FREE) < (margem_req * 2.2))
-           {
-            Comment("⚠️ [MARGEM INSUFICIENTE] Aguardando saldo livre para abrir o par Hedge.");
-            return;
-           }
+         Print("[COMPRA 2/10] Ordem ", (total_ordens_ativas + 1), "/", InpMaxOrdens, " | Lote: ", InpLotSize);
+         if(trade.Buy(InpLotSize, _Symbol, ask, 0, 0, "Sniper 2/10 Buy"))
+            barra_viva_interna = hora_vela_atual;
         }
-
-      trade.Buy(InpLotSize, _Symbol, ask, 0, 0, "Hedge Init Buy");
-      trade.Sell(InpLotSize, _Symbol, bid, 0, 0, "Hedge Init Sell");
-      return;
-     }
-
-   //====================================================================
-   // ETAPA 3: SUBIU ALVO -> FECHA O BUY VENCEDOR E ESPERA DESCER!
-   //====================================================================
-   if(!ja_colheu_vencedor && ticket_buy > 0 && bid >= (open_buy + alvo) && (TimeCurrent() - ultima_tentativa) >= 5)
-     {
-      ultima_tentativa = TimeCurrent();
-      if(PositionSelectByTicket(ticket_buy))
+      else if(bid <= gatilho_venda)
         {
-         double ganho = PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP) + PositionGetDouble(POSITION_COMMISSION);
-         if(trade.PositionClose(ticket_buy))
-           {
-            lucro_ja_colhido  += ganho;
-            ja_colheu_vencedor = true;
-            Print("🎯 [COLHEU BUY] Lucro guardado: US$ ", DoubleToString(ganho, 2), " | Aguardando recuo!");
-           }
+         Print("[VENDA 2/10] Ordem ", (total_ordens_ativas + 1), "/", InpMaxOrdens, " | Lote: ", InpLotSize);
+         if(trade.Sell(InpLotSize, _Symbol, bid, 0, 0, "Sniper 2/10 Sell"))
+            barra_viva_interna = hora_vela_atual;
         }
      }
 
-   //====================================================================
-   // ETAPA 4: DESCEU ALVO -> FECHA O SELL VENCEDOR E ESPERA SUBIR!
-   //====================================================================
-   else if(!ja_colheu_vencedor && ticket_sell > 0 && ask <= (open_sell - alvo) && (TimeCurrent() - ultima_tentativa) >= 5)
-     {
-      ultima_tentativa = TimeCurrent();
-      if(PositionSelectByTicket(ticket_sell))
-        {
-         double ganho = PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP) + PositionGetDouble(POSITION_COMMISSION);
-         if(trade.PositionClose(ticket_sell))
-           {
-            lucro_ja_colhido  += ganho;
-            ja_colheu_vencedor = true;
-            Print("🎯 [COLHEU SELL] Lucro guardado: US$ ", DoubleToString(ganho, 2), " | Aguardando recuo!");
-           }
-        }
-     }
-
-   string status = !ja_colheu_vencedor ? "VIGIANDO ALVO P/ COLHER O VENCEDOR" : "⏳ VENCEDOR COLHIDO! ESPERANDO PREÇO VOLTAR P/ FECHAR NO AZUL";
-   Comment("🟢 [HEDGE COLHE BTC FLUIDO V1.30]\n",
-           "Status: ", status, "\n",
-           "Lote: ", InpLotSize, " | Alvo Colheita: ", InpAlvoColheitaPts, " pts\n",
-           "Lucro Já Colhido: US$ ", DoubleToString(lucro_ja_colhido, 2), " | Perna Restante: US$ ", DoubleToString(flutuante_aberto, 2), "\n",
-           "Saldo Líquido Ciclo: US$ ", DoubleToString(saldo_ciclo, 2), " (Meta Fechamento: +US$ ", InpLucroLiquidoCiclo, ")");
+   Comment("🟢 [SNIPER VELAS INTERNAS V2010 - SINCRONIZADO H6]\n",
+           "Status Ciclo: ", (ciclo_encerrado_neste_bloco ? "⏳ AGUARDANDO PRÓXIMO CANDLE DE 6H (H6)" : "⚡ CICLO ATIVO NA PISTA"), "\n",
+           "Ordens Ativas: ", total_ordens_ativas, " / ", InpMaxOrdens, " | Flutuante: US$ ", DoubleToString(lucro_total_ciclo, 2));
   }
 
-void FecharTudo()
+bool HorarioPermitido()
+  {
+   MqlDateTime tempo;
+   TimeCurrent(tempo);
+   
+   if(InpBloquearFDS && (tempo.day_of_week == 0 || tempo.day_of_week == 6))
+      return false;
+      
+   if(tempo.day_of_week == 1 && tempo.hour < InpHoraInicioSegunda)
+      return false;
+      
+   if(tempo.day_of_week == 5 && tempo.hour >= InpHoraFimSexta)
+      return false;
+      
+   return true;
+  }
+
+void FecharTodasPosicoes()
   {
    for(int i=PositionsTotal()-1; i>=0; i--)
-     if(PositionGetSymbol(i) == _Symbol && PositionGetInteger(POSITION_MAGIC) == magic)
-       trade.PositionClose(PositionGetTicket(i));
+     {
+      if(PositionGetSymbol(i) == _Symbol && PositionGetInteger(POSITION_MAGIC) == magic)
+        {
+         ulong ticket = PositionGetInteger(POSITION_TICKET);
+         trade.PositionClose(ticket);
+        }
+     }
   }
-//+------------------------------------------------------------------+
