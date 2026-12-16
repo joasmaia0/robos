@@ -1,3 +1,5 @@
+
+
 //+------------------------------------------------------------------+
 //|                               Sniper_Extremos_Invertido_V130.mq5 |
 //|                                           Engenheiro Chefe QG    |
@@ -128,4 +130,3 @@ void FecharTudo()
          trade.PositionClose(PositionGetTicket(i));
   }
 //+------------------------------------------------------------------+
-
