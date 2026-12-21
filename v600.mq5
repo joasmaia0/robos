@@ -202,11 +202,11 @@ void OnTick()
       trade.SetExpertMagicNumber(InpMagicBase + s);
 
       // Preço acima da linha do gatilho -> Vende (Chave 1)
-      if(bid > slots[s].preco_linha && slots[s].chave == 1)
+      if(ask > slots[s].preco_linha && slots[s].chave == 1)
         {
          if(TemMargemLivre(ORDER_TYPE_SELL, prox_lote, bid))
            {
-            if(trade.Sell(prox_lote, _Symbol, bid, 0, 0, "Malha_S" + IntegerToString(s)))
+            if(trade.Buy(prox_lote, _Symbol, ask, 0, 0, "Malha_S" + IntegerToString(s)))
               {
                slots[s].lote_atual = prox_lote;
                slots[s].chave      = 2;
@@ -215,11 +215,11 @@ void OnTick()
            }
         }
       // Preço abaixo da linha do gatilho -> Compra (Chave 2)
-      else if(ask < slots[s].preco_linha && slots[s].chave == 2)
+      else if(bid < slots[s].preco_linha && slots[s].chave == 2)
         {
          if(TemMargemLivre(ORDER_TYPE_BUY, prox_lote, ask))
            {
-            if(trade.Buy(prox_lote, _Symbol, ask, 0, 0, "Malha_S" + IntegerToString(s)))
+            if(trade.Sell(prox_lote, _Symbol, bid, 0, 0, "Malha_S" + IntegerToString(s)))
               {
                slots[s].lote_atual = prox_lote;
                slots[s].chave      = 1;
