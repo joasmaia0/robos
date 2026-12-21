@@ -1,4 +1,3 @@
-
 //+------------------------------------------------------------------+
 //|                              Grid_MultiGatilhos_30Centavos_V25.mq5|
 //|                                           Engenheiro Chefe QG    |
