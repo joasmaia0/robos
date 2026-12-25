@@ -1,28 +1,30 @@
 //+------------------------------------------------------------------+
-//|                                 Rompimento_Close_CorteCorpo70.mq5|
+//|                             Rompimento_Close_CorteCorpo_Puro.mq5 |
 //|                        QG-Python / Bancada Quantitativa MQL5     |
 //+------------------------------------------------------------------+
 #property copyright "QG-Python"
-#property version   "1.00"
+#property version   "1.20"
 #property strict
 
 #include <Trade\Trade.mqh>
 CTrade trade;
 
 // ==================================================================
-// ⚙️ PAINEL DE PARÂMETROS (CORTE POR CORPO CONTRÁRIO > 70% ANTERIOR)
+// ⚙️ PAINEL DE PARÂMETROS (REGRA PURA: SEM BUFFER E SEM LIMITE TEMPO)
 // ==================================================================
 input double InpLote                = 0.01;     // Volume fixo (Lote)
-input int    InpBufferPontos        = 15;       // Pontos além do Close anterior para disparar entrada
-input int    InpMaxPercentualTempo  = 35;       // "No começo da vela": entra só nos primeiros 35% do tempo
-input double InpPercCorpoCorte      = 70.0;     // Encerra se o corpo contrário passar de X% do corpo anterior
-input int    InpMinCorpoAnteriorPts = 30;       // Ignora se a vela anterior foi um Doji minúsculo (pontos)
-input int    InpMaxSpreadPontos     = 50;       // Spread máximo permitido (50 p/ XAUUSD/EURUSD | 2500 p/ BTCUSD)
-input int    InpMagicNumber         = 20261229; // Identificador exclusivo do robô
+input double InpPercCorpoCorte      = 40.0;     // Encerra se o corpo contrário passar de X% do corpo anterior
+input int    InpMaxSpreadPontos     = 3000;     // Spread máximo permitido (3000 p/ BTCUSD | 60 p/ XAUUSD)
+input int    InpMaxTentativasCandle = 2;        // Máximo de tentativas por candle em caso de recusa
+input int    InpIntervaloErroSeg    = 15;       // Espera (segundos) após eventual recusa da corretora
+input int    InpMagicNumber         = 20261230; // Identificador exclusivo do robô
 
 // Variáveis globais de controle
-datetime ultimaVelaOperada = 0;
-datetime velaAbertaPosicao = 0;
+datetime ultimaVelaOperada  = 0;
+datetime velaAbertaPosicao  = 0;
+datetime velaControleErro   = 0;
+datetime ultimoErroTempo    = 0;
+int      tentativasNaVela   = 0;
 
 //+------------------------------------------------------------------+
 //| Inicialização                                                    |
@@ -30,8 +32,8 @@ datetime velaAbertaPosicao = 0;
 int OnInit()
 {
    trade.SetExpertMagicNumber(InpMagicNumber);
-   trade.SetDeviationInPoints(15);
-   Print("✅ Rompimento_Close_CorteCorpo70 iniciado! Magic: ", InpMagicNumber);
+   trade.SetDeviationInPoints(20);
+   Print("✅ Rompimento_Close_CorteCorpo_Puro iniciado! Magic: ", InpMagicNumber);
    return(INIT_SUCCEEDED);
 }
 
@@ -72,6 +74,13 @@ void OnTick()
    double   bid            = SymbolInfoDouble(_Symbol, SYMBOL_BID);
    double   point          = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
 
+   // Reseta contador de tentativas quando vira para um novo candle
+   if(tempoVelaAtual != velaControleErro)
+   {
+      velaControleErro = tempoVelaAtual;
+      tentativasNaVela = 0;
+   }
+
    // 1. GERENCIAMENTO DA POSIÇÃO ABERTA
    ulong ticket = 0;
    long  tipoPos = -1;
@@ -85,12 +94,11 @@ void OnTick()
          return;
       }
 
-      // B) Se ainda está na mesma vela, checa se o corpo contrário cresceu > 70% do corpo anterior
+      // B) Se ainda está na mesma vela, checa se o corpo contrário cresceu > X% do corpo anterior
       double limiteCorpoCorte = corpoAnterior * (InpPercCorpoCorte / 100.0);
 
       if(tipoPos == POSITION_TYPE_BUY)
       {
-         // Está COMPRADO -> verifica tamanho do corpo vermelho atual (OpenAtual - Bid)
          double corpoVermelhoAtual = openAtual - bid;
          if(corpoVermelhoAtual > limiteCorpoCorte)
          {
@@ -102,7 +110,6 @@ void OnTick()
       }
       else if(tipoPos == POSITION_TYPE_SELL)
       {
-         // Está VENDIDO -> verifica tamanho do corpo verde atual (Ask - OpenAtual)
          double corpoVerdeAtual = ask - openAtual;
          if(corpoVerdeAtual > limiteCorpoCorte)
          {
@@ -113,47 +120,50 @@ void OnTick()
          }
       }
 
-      return; // Mantém a posição aberta enquanto não bater nos 70% nem fechar o candle
+      return; // Mantém a posição aberta enquanto não bater no corte nem fechar o candle
    }
 
-   // 2. TRAVA DE 1 JOGADA POR CANDLE
+   // 2. TRAVA DE 1 JOGADA POR CANDLE + PROTEÇÃO CONTRA RECUSA
    if(tempoVelaAtual == ultimaVelaOperada)
       return;
 
-   // 3. GARANTE QUE ESTÁ NO COMEÇO DA VELA (primeiros 35% do tempo)
-   int duracaoVelaSeg = PeriodSeconds(_Period);
-   int segDecorridos  = (int)(TimeCurrent() - tempoVelaAtual);
-   double percTempo   = (duracaoVelaSeg > 0) ? ((double)segDecorridos / duracaoVelaSeg) * 100.0 : 100.0;
-
-   if(percTempo > InpMaxPercentualTempo)
+   if(tentativasNaVela >= InpMaxTentativasCandle)
       return;
 
-   // 4. FILTRO DE SPREAD E TAMANHO MÍNIMO DO CORPO ANTERIOR
+   if((TimeCurrent() - ultimoErroTempo) < InpIntervaloErroSeg)
+      return;
+
+   // 3. FILTRO DE SPREAD MÁXIMO
    if(SymbolInfoInteger(_Symbol, SYMBOL_SPREAD) > InpMaxSpreadPontos)
       return;
 
-   if((corpoAnterior / point) < InpMinCorpoAnteriorPts)
-      return; // Evita entrar se a vela anterior não teve corpo relevante
-
-   // 5. GATILHO NO COMEÇO DA VELA: SUBIU ACIMA DO CLOSE -> COMPRA | DESCEU ABAIXO -> VENDA
-   double bufferDist = InpBufferPontos * point;
-
-   if(ask > (closeAnterior + bufferDist))
+   // 4. GATILHO PURO: SUBIU ACIMA DO CLOSE ANTERIOR -> COMPRA | DESCEU ABAIXO -> VENDA
+   if(ask > closeAnterior)
    {
-      if(trade.Buy(InpLote, _Symbol, ask, 0.0, 0.0, "Compra Inicio + Corte70"))
+      if(trade.Buy(InpLote, _Symbol, ask, 0.0, 0.0, "Compra Puro + CorteCorpo"))
       {
          ultimaVelaOperada = tempoVelaAtual;
          velaAbertaPosicao = tempoVelaAtual;
-         Print("📈 COMPRA aberta no começo da vela! Ask: ", ask);
+         Print("📈 COMPRA aberta! Ask: ", ask, " > CloseAnt: ", closeAnterior);
+      }
+      else
+      {
+         tentativasNaVela++;
+         ultimoErroTempo = TimeCurrent();
       }
    }
-   else if(bid < (closeAnterior - bufferDist))
+   else if(bid < closeAnterior)
    {
-      if(trade.Sell(InpLote, _Symbol, bid, 0.0, 0.0, "Venda Inicio + Corte70"))
+      if(trade.Sell(InpLote, _Symbol, bid, 0.0, 0.0, "Venda Puro + CorteCorpo"))
       {
          ultimaVelaOperada = tempoVelaAtual;
          velaAbertaPosicao = tempoVelaAtual;
-         Print("📉 VENDA aberta no começo da vela! Bid: ", bid);
+         Print("📉 VENDA aberta! Bid: ", bid, " < CloseAnt: ", closeAnterior);
+      }
+      else
+      {
+         tentativasNaVela++;
+         ultimoErroTempo = TimeCurrent();
       }
    }
 }
