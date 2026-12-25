@@ -1,263 +1,161 @@
 //+------------------------------------------------------------------+
-//|                              Grid_MultiGatilhos_30Centavos_V25.mq5|
-//|                                           Engenheiro Chefe QG    |
+//|                                 Rompimento_Close_CorteCorpo70.mq5|
+//|                        QG-Python / Bancada Quantitativa MQL5     |
 //+------------------------------------------------------------------+
-#property copyright "Engenheiro Chefe QG - 2026"
-#property version   "25.00"
+#property copyright "QG-Python"
+#property version   "1.00"
 #property strict
 
 #include <Trade\Trade.mqh>
 CTrade trade;
 
-//====================================================================
-// 🎰 PAINEL CONFIGURÁVEL (MALHA DE GATILHOS A CADA US$ 0,30 NO PREÇO)
-//====================================================================
-input group      "--- 1. IDENTIFICAÇÃO E JUROS COMPOSTOS ---"
-input ulong      InpMagicBase          = 20262500;   // Magic Base (usa +0 até +29 para cada linha da malha)
-input double     InpBancaPorDegrau     = 50.00;      // A cada US$ 50,00 na conta, sobe +1 degrau de lote
-input double     InpLoteBaseDegrau     = 0.01;       // Lote base por degrau (0.01 recomendado p/ malha múltipla)
-input double     InpLoteMaxInicio      = 0.20;       // Teto máximo do lote inicial por linha
-input double     InpLoteMaxOrdem       = 1.00;       // Volume máximo permitido em uma única ordem
-input bool       InpEscalarMetaComLote = true;       // Escala a meta proporcionalmente ao lote
+// ==================================================================
+// ⚙️ PAINEL DE PARÂMETROS (CORTE POR CORPO CONTRÁRIO > 70% ANTERIOR)
+// ==================================================================
+input double InpLote                = 0.01;     // Volume fixo (Lote)
+input int    InpBufferPontos        = 15;       // Pontos além do Close anterior para disparar entrada
+input int    InpMaxPercentualTempo  = 35;       // "No começo da vela": entra só nos primeiros 35% do tempo
+input double InpPercCorpoCorte      = 70.0;     // Encerra se o corpo contrário passar de X% do corpo anterior
+input int    InpMinCorpoAnteriorPts = 30;       // Ignora se a vela anterior foi um Doji minúsculo (pontos)
+input int    InpMaxSpreadPontos     = 50;       // Spread máximo permitido (50 p/ XAUUSD/EURUSD | 2500 p/ BTCUSD)
+input int    InpMagicNumber         = 20261229; // Identificador exclusivo do robô
 
-input group      "--- 2. MALHA DE GATILHOS NO GRÁFICO ---"
-input int        InpEspacoGatilhosPts  = 30;         // Distância entre gatilhos (30 pts = US$ 0,30 na cotação BTCUSD)
-input int        InpMaxLinhasAtivas    = 10;         // Máximo de gatilhos operando simultaneamente (máx 30)
-input int        InpMaxOrdensPorLinha  = 15;         // Máximo de ordens acumuladas dentro de cada gatilho
-input double     InpLucroAlvoLinhaUSD  = 0.10;       // Meta de lucro para fechar e reiniciar o gatilho (US$)
+// Variáveis globais de controle
+datetime ultimaVelaOperada = 0;
+datetime velaAbertaPosicao = 0;
 
-input group      "--- 3. ESCUDO GLOBAL DA CONTA ---"
-input double     InpStopGlobalUSD      = 25.00;      // Fecha todas as linhas se o flutuante total atingir -US$ 25,00
-input int        InpMaxHorasLinha      = 24;         // Renova gatilho preso após 24h
-
-#define MAX_SLOTS 30
-
-struct SlotGatilho
-  {
-   bool     ativo;
-   double   preco_linha;
-   double   lote_atual;
-   double   lote_base;
-   double   passo_soma;
-   double   meta_usd;
-   int      chave;          // 1 = pronto p/ Vender acima | 2 = pronto p/ Comprar abaixo
-   datetime inicio;
-   datetime ultima_op;
-  };
-
-SlotGatilho slots[MAX_SLOTS];
-datetime    ultimo_stop_global = 0;
-
+//+------------------------------------------------------------------+
+//| Inicialização                                                    |
+//+------------------------------------------------------------------+
 int OnInit()
-  {
-   for(int s = 0; s < MAX_SLOTS; s++)
-      ResetarSlot(s);
-   Print("🔌 [QG-MQL5] Malha Multi-Gatilhos V25.00 Ativada! Espaçamento: ", InpEspacoGatilhosPts, " pts.");
+{
+   trade.SetExpertMagicNumber(InpMagicNumber);
+   trade.SetDeviationInPoints(15);
+   Print("✅ Rompimento_Close_CorteCorpo70 iniciado! Magic: ", InpMagicNumber);
    return(INIT_SUCCEEDED);
-  }
+}
 
-void ResetarSlot(int s)
-  {
-   slots[s].ativo       = false;
-   slots[s].preco_linha = 0.0;
-   slots[s].lote_atual  = 0.0;
-   slots[s].lote_base   = 0.0;
-   slots[s].passo_soma  = 0.0;
-   slots[s].meta_usd    = 0.0;
-   slots[s].chave       = 1;
-   slots[s].inicio      = 0;
-   slots[s].ultima_op   = 0;
-  }
+//+------------------------------------------------------------------+
+//| Verifica posição aberta pelo robô e retorna ticket e tipo        |
+//+------------------------------------------------------------------+
+bool ExistePosicaoAberta(ulong &ticketPosicao, long &tipoPosicao)
+{
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(PositionSelectByTicket(ticket))
+      {
+         if(PositionGetString(POSITION_SYMBOL) == _Symbol &&
+            PositionGetInteger(POSITION_MAGIC) == InpMagicNumber)
+         {
+            ticketPosicao = ticket;
+            tipoPosicao   = PositionGetInteger(POSITION_TYPE);
+            return(true);
+         }
+      }
+   }
+   return(false);
+}
 
-void CalcularEscalaSlot(int s)
-  {
-   double saldo = AccountInfoDouble(ACCOUNT_BALANCE);
-   int degraus = (int)MathFloor(saldo / MathMax(InpBancaPorDegrau, 1.0));
-   if(degraus < 1) degraus = 1;
-
-   double l_calc = NormalizeDouble(degraus * InpLoteBaseDegrau, 2);
-   if(l_calc < InpLoteBaseDegrau) l_calc = InpLoteBaseDegrau;
-   if(l_calc > InpLoteMaxInicio)  l_calc = InpLoteMaxInicio;
-
-   slots[s].lote_base  = l_calc;
-   slots[s].passo_soma = l_calc;
-   slots[s].lote_atual = l_calc;
-
-   if(InpEscalarMetaComLote && InpLoteBaseDegrau > 0)
-      slots[s].meta_usd = NormalizeDouble(InpLucroAlvoLinhaUSD * (l_calc / InpLoteBaseDegrau), 2);
-   else
-      slots[s].meta_usd = InpLucroAlvoLinhaUSD;
-  }
-
+//+------------------------------------------------------------------+
+//| Loop Principal (Tick a Tick)                                     |
+//+------------------------------------------------------------------+
 void OnTick()
-  {
-   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-   double mid = NormalizeDouble((ask + bid) / 2.0, _Digits);
-   double passo_grade = MathMax(InpEspacoGatilhosPts, 1) * _Point;
+{
+   datetime tempoVelaAtual = iTime(_Symbol, _Period, 0);
+   double   openAtual      = iOpen(_Symbol, _Period, 0);
+   double   openAnterior   = iOpen(_Symbol, _Period, 1);
+   double   closeAnterior  = iClose(_Symbol, _Period, 1);
+   double   corpoAnterior  = MathAbs(closeAnterior - openAnterior);
 
-   // 1. Audita o flutuante global de todas as linhas da malha
-   double flutuante_global = 0.0;
-   int ordens_por_slot[MAX_SLOTS];
-   double lucro_por_slot[MAX_SLOTS];
-   ArrayInitialize(ordens_por_slot, 0);
-   ArrayInitialize(lucro_por_slot, 0.0);
+   double   ask            = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double   bid            = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double   point          = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
 
-   for(int i = PositionsTotal() - 1; i >= 0; i--)
-     {
-      if(PositionGetSymbol(i) == _Symbol)
-        {
-         ulong m = PositionGetInteger(POSITION_MAGIC);
-         if(m >= InpMagicBase && m < (InpMagicBase + MAX_SLOTS))
-           {
-            int idx = (int)(m - InpMagicBase);
-            double res = PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP) + PositionGetDouble(POSITION_COMMISSION);
-            ordens_por_slot[idx]++;
-            lucro_por_slot[idx] += res;
-            flutuante_global    += res;
-           }
-        }
-     }
+   // 1. GERENCIAMENTO DA POSIÇÃO ABERTA
+   ulong ticket = 0;
+   long  tipoPos = -1;
+   if(ExistePosicaoAberta(ticket, tipoPos))
+   {
+      // A) Se a vela fechou e virou para o próximo candle -> ENCERRA NORMALMENTE
+      if(tempoVelaAtual != velaAbertaPosicao)
+      {
+         if(trade.PositionClose(ticket))
+            Print("⏱️ Jogada encerrada no fechamento do candle.");
+         return;
+      }
 
-   // Escudo Global: se a soma de todas as linhas cair até -InpStopGlobalUSD, zera tudo
-   if(flutuante_global <= -MathAbs(InpStopGlobalUSD))
-     {
-      Print("🛑 [STOP GLOBAL MALHA] Perda total atingiu US$ ", DoubleToString(flutuante_global, 2), ". Zerando malha!");
-      for(int s = 0; s < MAX_SLOTS; s++)
-         FecharSlot(s);
-      ultimo_stop_global = TimeCurrent();
+      // B) Se ainda está na mesma vela, checa se o corpo contrário cresceu > 70% do corpo anterior
+      double limiteCorpoCorte = corpoAnterior * (InpPercCorpoCorte / 100.0);
+
+      if(tipoPos == POSITION_TYPE_BUY)
+      {
+         // Está COMPRADO -> verifica tamanho do corpo vermelho atual (OpenAtual - Bid)
+         double corpoVermelhoAtual = openAtual - bid;
+         if(corpoVermelhoAtual > limiteCorpoCorte)
+         {
+            if(trade.PositionClose(ticket))
+               Print("🛑 CORTE DE DEFESA (Compra): Corpo vermelho (", DoubleToString(corpoVermelhoAtual/point, 0),
+                     " pts) passou de ", InpPercCorpoCorte, "% do corpo anterior!");
+            return;
+         }
+      }
+      else if(tipoPos == POSITION_TYPE_SELL)
+      {
+         // Está VENDIDO -> verifica tamanho do corpo verde atual (Ask - OpenAtual)
+         double corpoVerdeAtual = ask - openAtual;
+         if(corpoVerdeAtual > limiteCorpoCorte)
+         {
+            if(trade.PositionClose(ticket))
+               Print("🛑 CORTE DE DEFESA (Venda): Corpo verde (", DoubleToString(corpoVerdeAtual/point, 0),
+                     " pts) passou de ", InpPercCorpoCorte, "% do corpo anterior!");
+            return;
+         }
+      }
+
+      return; // Mantém a posição aberta enquanto não bater nos 70% nem fechar o candle
+   }
+
+   // 2. TRAVA DE 1 JOGADA POR CANDLE
+   if(tempoVelaAtual == ultimaVelaOperada)
       return;
-     }
 
-   if((TimeCurrent() - ultimo_stop_global) < 30) return;
-      // 2. Verifica cada gatilho ativo: encerra e reinicia imediatamente ao bater a meta!
-      
-   int linhas_ativas = 0;
-   for(int s = 0; s < MAX_SLOTS; s++)
-     {
-      if(ordens_por_slot[s] > 0)
-        {
-         slots[s].ativo = true;
-         linhas_ativas++;
+   // 3. GARANTE QUE ESTÁ NO COMEÇO DA VELA (primeiros 35% do tempo)
+   int duracaoVelaSeg = PeriodSeconds(_Period);
+   int segDecorridos  = (int)(TimeCurrent() - tempoVelaAtual);
+   double percTempo   = (duracaoVelaSeg > 0) ? ((double)segDecorridos / duracaoVelaSeg) * 100.0 : 100.0;
 
-         bool bateu_meta  = (lucro_por_slot[s] >= slots[s].meta_usd && slots[s].meta_usd > 0);
-         bool estourou    = (ordens_por_slot[s] >= InpMaxOrdensPorLinha);
-         bool venceu_hora = (slots[s].inicio > 0 && (TimeCurrent() - slots[s].inicio) >= (InpMaxHorasLinha * 3600));
+   if(percTempo > InpMaxPercentualTempo)
+      return;
 
-         if(bateu_meta || estourou || venceu_hora)
-           {
-            double ponto_reinicio = slots[s].preco_linha;
-            FecharSlot(s);
-            linhas_ativas--;
+   // 4. FILTRO DE SPREAD E TAMANHO MÍNIMO DO CORPO ANTERIOR
+   if(SymbolInfoInteger(_Symbol, SYMBOL_SPREAD) > InpMaxSpreadPontos)
+      return;
 
-            // Se ganhou no ponto, já deixa o gatilho rearmado imediatamente no mesmo ponto!
-            if(bateu_meta && ponto_reinicio > 0)
-              {
-               slots[s].ativo       = true;
-               slots[s].preco_linha = ponto_reinicio;
-               slots[s].inicio      = TimeCurrent();
-               CalcularEscalaSlot(s);
-               linhas_ativas++;
-              }
-           }
-        }
-      else if(slots[s].ativo)
-        {
-         linhas_ativas++;
-        }
-     }
+   if((corpoAnterior / point) < InpMinCorpoAnteriorPts)
+      return; // Evita entrar se a vela anterior não teve corpo relevante
 
-   // 3. Cria novos gatilhos na grade a cada US$ 0,30 (InpEspacoGatilhosPts) onde ainda não existe linha
-   double nivel_grade = NormalizeDouble(MathRound(mid / passo_grade) * passo_grade, _Digits);
-   int limite_linhas  = MathMin(InpMaxLinhasAtivas, MAX_SLOTS);
+   // 5. GATILHO NO COMEÇO DA VELA: SUBIU ACIMA DO CLOSE -> COMPRA | DESCEU ABAIXO -> VENDA
+   double bufferDist = InpBufferPontos * point;
 
-   if(linhas_ativas < limite_linhas && !ExisteLinhaPerto(nivel_grade, passo_grade * 0.8))
-     {
-      for(int s = 0; s < MAX_SLOTS; s++)
-        {
-         if(!slots[s].ativo && ordens_por_slot[s] == 0)
-           {
-            slots[s].ativo       = true;
-            slots[s].preco_linha = nivel_grade;
-            slots[s].chave       = 1;
-            slots[s].inicio      = TimeCurrent();
-            CalcularEscalaSlot(s);
-            linhas_ativas++;
-            break;
-           }
-        }
-     }
-
-   // 4. Executa a lógica de cruzamento (Vende acima / Compra abaixo) em cada gatilho ativo
-   double max_vol_broker = MathMin(InpLoteMaxOrdem, SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX));
-
-   for(int s = 0; s < MAX_SLOTS; s++)
-     {
-      if(!slots[s].ativo || slots[s].preco_linha <= 0) continue;
-      if((TimeCurrent() - slots[s].ultima_op) < 1) continue;
-
-      double prox_lote = NormalizeDouble(slots[s].lote_atual + slots[s].passo_soma, 2);
-      if(prox_lote > max_vol_broker) prox_lote = max_vol_broker;
-
-      trade.SetExpertMagicNumber(InpMagicBase + s);
-
-      // Preço acima da linha do gatilho -> Vende (Chave 1)
-      if(ask > slots[s].preco_linha && slots[s].chave == 1)
-        {
-         if(TemMargemLivre(ORDER_TYPE_SELL, prox_lote, bid))
-           {
-            if(trade.Buy(prox_lote, _Symbol, ask, 0, 0, "Malha_S" + IntegerToString(s)))
-              {
-               slots[s].lote_atual = prox_lote;
-               slots[s].chave      = 2;
-               slots[s].ultima_op  = TimeCurrent();
-              }
-           }
-        }
-      // Preço abaixo da linha do gatilho -> Compra (Chave 2)
-      else if(bid < slots[s].preco_linha && slots[s].chave == 2)
-        {
-         if(TemMargemLivre(ORDER_TYPE_BUY, prox_lote, ask))
-           {
-            if(trade.Sell(prox_lote, _Symbol, bid, 0, 0, "Malha_S" + IntegerToString(s)))
-              {
-               slots[s].lote_atual = prox_lote;
-               slots[s].chave      = 1;
-               slots[s].ultima_op  = TimeCurrent();
-              }
-           }
-        }
-     }
-
-   Comment("🟢 [MALHA MULTI-GATILHOS V25.00 | ", _Symbol, "]\n",
-           "Gatilhos Ativos na Malha: ", linhas_ativas, " / ", limite_linhas, " (Passo: ", InpEspacoGatilhosPts, " pts)\n",
-           "Banca: US$ ", DoubleToString(AccountInfoDouble(ACCOUNT_BALANCE), 2), " | Flutuante Global: US$ ", DoubleToString(flutuante_global, 2), " (Stop Global: -US$ ", InpStopGlobalUSD, ")");
-  }
-
-bool ExisteLinhaPerto(double preco, double tolerancia)
-  {
-   for(int s = 0; s < MAX_SLOTS; s++)
-      if(slots[s].ativo && MathAbs(slots[s].preco_linha - preco) < tolerancia)
-         return true;
-   return false;
-  }
-
-void FecharSlot(int s)
-  {
-   ulong m_alvo = InpMagicBase + s;
-   for(int i = PositionsTotal() - 1; i >= 0; i--)
-      if(PositionGetSymbol(i) == _Symbol && PositionGetInteger(POSITION_MAGIC) == m_alvo)
-         trade.PositionClose(PositionGetInteger(POSITION_TICKET));
-   ResetarSlot(s);
-  }
-
-bool TemMargemLivre(ENUM_ORDER_TYPE tipo, double vol, double preco)
-  {
-   double margem_req = 0;
-   if(OrderCalcMargin(tipo, _Symbol, vol, preco, margem_req))
-      if(AccountInfoDouble(ACCOUNT_MARGIN_FREE) < (margem_req * 1.5))
-         return false;
-   return true;
-  }
+   if(ask > (closeAnterior + bufferDist))
+   {
+      if(trade.Buy(InpLote, _Symbol, ask, 0.0, 0.0, "Compra Inicio + Corte70"))
+      {
+         ultimaVelaOperada = tempoVelaAtual;
+         velaAbertaPosicao = tempoVelaAtual;
+         Print("📈 COMPRA aberta no começo da vela! Ask: ", ask);
+      }
+   }
+   else if(bid < (closeAnterior - bufferDist))
+   {
+      if(trade.Sell(InpLote, _Symbol, bid, 0.0, 0.0, "Venda Inicio + Corte70"))
+      {
+         ultimaVelaOperada = tempoVelaAtual;
+         velaAbertaPosicao = tempoVelaAtual;
+         Print("📉 VENDA aberta no começo da vela! Bid: ", bid);
+      }
+   }
+}
 //+------------------------------------------------------------------+
    
