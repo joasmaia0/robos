@@ -1,5 +1,5 @@
 //+------------------------------------------------------------------+
-//|                                  XAUUSD_M10_Corpo250_EMA_RSI.mq5 |
+//|                             XAUUSD_H1_Venda_Close_Stop60Corpo.mq5|
 //|                        QG-Python / Bancada Quantitativa MQL5     |
 //+------------------------------------------------------------------+
 #property copyright "QG-Python"
@@ -10,29 +10,27 @@
 CTrade trade;
 
 // ==================================================================
-// ⚙️ PAINEL DE PARÂMETROS (CONFIGURAÇÃO VENCEDORA XAUUSD M10)
+// ⚙️ PAINEL DE PARÂMETROS (XAUUSD H1 | SUBIU > CLOSE -> VENDA | SL 60%)
 // ==================================================================
 input group "=== Gerenciamento e Proteção de Banca ==="
-input double InpLote              = 0.01;      // Volume fixo (Lote)
-input int    InpStopLossPts       = 500;       // Stop Loss calibrado (500 pts = US$ 5,00)
-input int    InpTakeProfitPts     = 0;         // Take Profit fixo (0 = encerra no fechamento da vela M10)
-input int    InpMaxSpreadPontos   = 25;        // Spread máximo permitido no Ouro ECN (pontos)
-input int    InpMagicNumber       = 20261233;  // Identificador exclusivo do robô
+input double InpLote                = 0.01;      // Volume fixo (Lote)
+input double InpPercStopCorpo       = 60.0;      // Stop Loss = X% do corpo da vela H1 anterior
+input int    InpMaxStopLossPts      = 0;         // Teto máximo de SL em pontos (0 = usa só 60% | ex: 600)
+input int    InpMinCorpoAntPts      = 50;        // Ignora se o corpo da vela H1 anterior for < 50 pts
+input int    InpMaxSpreadPontos     = 30;        // Spread máximo permitido no Ouro ECN (pontos)
+input int    InpMagicNumber         = 20261235;  // Identificador exclusivo do robô
 
-input group "=== Filtros da Estratégia Vencedora (M10) ==="
-input int    InpMinCorpoPts       = 250;       // Corpo mínimo da vela M10 anterior (pontos)
-input int    InpBufferRompPts     = 20;        // Pontos acima do Close anterior para disparar Compra
-input int    InpMaxMinutosEntrada = 3;         // Janela inicial da vela M10 (primeiros 3 minutos)
-input int    InpPeriodoEMA        = 20;        // Período da EMA de tendência
-input int    InpPeriodoRSI        = 14;        // Período do RSI
-input double InpRSIMin            = 55.0;      // RSI mínimo de força compradora
-input double InpRSIMax            = 70.0;      // RSI máximo (evita topo esticado)
+input group "=== Janela de Entrada e Segurança ==="
+input int    InpMaxMinutosEntrada   = 20;        // Entra apenas nos primeiros 20 minutos da hora H1
+input int    InpMaxTentativasHora   = 2;         // Máximo de tentativas na mesma hora se houver recusa
+input int    InpIntervaloErroSeg    = 15;        // Espera (segundos) após eventual falha de envio
 
-// Handles e controle
-int      handleEMA = INVALID_HANDLE;
-int      handleRSI = INVALID_HANDLE;
-datetime ultimaVelaOperada = 0;
-datetime velaAbertaPosicao = 0;
+// Variáveis globais de controle
+datetime ultimaHoraOperada  = 0;
+datetime horaAbertaPosicao  = 0;
+datetime horaControleErro   = 0;
+datetime ultimoErroTempo    = 0;
+int      tentativasNaHora   = 0;
 
 //+------------------------------------------------------------------+
 //| Inicialização                                                    |
@@ -41,27 +39,8 @@ int OnInit()
 {
    trade.SetExpertMagicNumber(InpMagicNumber);
    trade.SetDeviationInPoints(15);
-
-   handleEMA = iMA(_Symbol, PERIOD_M10, InpPeriodoEMA, 0, MODE_EMA, PRICE_CLOSE);
-   handleRSI = iRSI(_Symbol, PERIOD_M10, InpPeriodoRSI, PRICE_CLOSE);
-
-   if(handleEMA == INVALID_HANDLE || handleRSI == INVALID_HANDLE)
-   {
-      Print("❌ Erro ao carregar indicadores EMA ou RSI em M10.");
-      return(INIT_FAILED);
-   }
-
-   Print("✅ XAUUSD_M10_Corpo250_EMA_RSI iniciado! SL: ", InpStopLossPts, " pts | Magic: ", InpMagicNumber);
+   Print("✅ XAUUSD_H1_Venda_Close_Stop60Corpo iniciado! Stop: ", InpPercStopCorpo, "% corpo ant | Magic: ", InpMagicNumber);
    return(INIT_SUCCEEDED);
-}
-
-//+------------------------------------------------------------------+
-//| Finalização                                                      |
-//+------------------------------------------------------------------+
-void OnDeinit(const int reason)
-{
-   if(handleEMA != INVALID_HANDLE) IndicatorRelease(handleEMA);
-   if(handleRSI != INVALID_HANDLE) IndicatorRelease(handleRSI);
 }
 
 //+------------------------------------------------------------------+
@@ -90,27 +69,40 @@ bool ExistePosicaoAberta(ulong &ticketPosicao)
 //+------------------------------------------------------------------+
 void OnTick()
 {
-   datetime tempoVelaM10 = iTime(_Symbol, PERIOD_M10, 0);
-   if(tempoVelaM10 == 0) return;
+   datetime tempoHoraAtual = iTime(_Symbol, PERIOD_H1, 0);
+   if(tempoHoraAtual == 0) return;
 
-   // 1. Encerra a operação automaticamente assim que a vela M10 fecha
+   // Reseta contador de tentativas quando vira para nova hora H1
+   if(tempoHoraAtual != horaControleErro)
+   {
+      horaControleErro = tempoHoraAtual;
+      tentativasNaHora = 0;
+   }
+
+   // 1. Se virou para a próxima hora H1 -> encerra a venda automaticamente
    ulong ticket = 0;
    if(ExistePosicaoAberta(ticket))
    {
-      if(tempoVelaM10 != velaAbertaPosicao)
+      if(tempoHoraAtual != horaAbertaPosicao)
       {
          if(trade.PositionClose(ticket))
-            Print("⏱️ Compra encerrada no fechamento da vela M10.");
+            Print("⏱️ Venda H1 encerrada no fechamento do candle.");
       }
       return;
    }
 
-   // 2. Trava rígida: máximo 1 operação por vela M10
-   if(tempoVelaM10 == ultimaVelaOperada)
+   // 2. Trava rígida: no máximo 1 venda por hora H1 + blindagem contra recusa
+   if(tempoHoraAtual == ultimaHoraOperada)
       return;
 
-   // 3. Janela inicial: entra apenas nos primeiros 3 minutos (180s) da vela M10
-   int segDecorridos = (int)(TimeCurrent() - tempoVelaM10);
+   if(tentativasNaHora >= InpMaxTentativasHora)
+      return;
+
+   if((TimeCurrent() - ultimoErroTempo) < InpIntervaloErroSeg)
+      return;
+
+   // 3. Janela inicial: apenas nos primeiros 20 minutos da hora H1
+   int segDecorridos = (int)(TimeCurrent() - tempoHoraAtual);
    if(segDecorridos > (InpMaxMinutosEntrada * 60))
       return;
 
@@ -118,43 +110,46 @@ void OnTick()
    if(SymbolInfoInteger(_Symbol, SYMBOL_SPREAD) > InpMaxSpreadPontos)
       return;
 
-   // 5. Dados da vela M10 anterior fechada (índice 1)
-   double openAnt  = iOpen(_Symbol, PERIOD_M10, 1);
-   double closeAnt = iClose(_Symbol, PERIOD_M10, 1);
+   // 5. Calcula o tamanho do corpo da vela H1 anterior (índice 1)
+   double openAnt  = iOpen(_Symbol, PERIOD_H1, 1);
+   double closeAnt = iClose(_Symbol, PERIOD_H1, 1);
    double point    = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
 
-   double corpoAntPts = (closeAnt - openAnt) / point;
-   if(corpoAntPts < InpMinCorpoPts)
-      return; // Exige vela anterior verde >= 250 pontos
+   double corpoAnt    = MathAbs(closeAnt - openAnt);
+   double corpoAntPts = corpoAnt / point;
 
-   // 6. Indicadores EMA 20 e RSI 14 fechados (índices 1 e 2)
-   double ema[], rsi[];
-   ArraySetAsSeries(ema, true);
-   ArraySetAsSeries(rsi, true);
-
-   if(CopyBuffer(handleEMA, 0, 0, 4, ema) < 4) return;
-   if(CopyBuffer(handleRSI, 0, 0, 4, rsi) < 4) return;
-
-   bool condEMA = (closeAnt > ema[1]) && (ema[1] > ema[2]);
-   bool condRSI = (rsi[1] >= InpRSIMin) && (rsi[1] <= InpRSIMax);
-
-   if(!condEMA || !condRSI)
+   if(corpoAntPts < InpMinCorpoAntPts)
       return;
 
-   // 7. Gatilho: Ask ultrapassou Close anterior + Buffer de 20 pontos
+   // 6. Gatilho: no início da hora H1, preço subiu acima do Close anterior -> VENDA (Sell)
    double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-   double nivelCompra = closeAnt + (InpBufferRompPts * point);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
 
-   if(ask >= nivelCompra)
+   if(ask > closeAnt)
    {
-      double sl = (InpStopLossPts > 0)   ? NormalizeDouble(ask - InpStopLossPts * point, _Digits)   : 0.0;
-      double tp = (InpTakeProfitPts > 0) ? NormalizeDouble(ask + InpTakeProfitPts * point, _Digits) : 0.0;
+      double distStop = corpoAnt * (InpPercStopCorpo / 100.0);
+      if(InpMaxStopLossPts > 0 && distStop > (InpMaxStopLossPts * point))
+         distStop = InpMaxStopLossPts * point;
 
-      if(trade.Buy(InpLote, _Symbol, ask, sl, tp, "M10 Corpo250 EMA+RSI"))
+      // Garante distância mínima exigida pela corretora (Stops Level)
+      long stopLevelPts = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL);
+      if(distStop < (stopLevelPts + 10) * point)
+         distStop = (stopLevelPts + 10) * point;
+
+      double sl = NormalizeDouble(bid + distStop, _Digits);
+
+      if(trade.Sell(InpLote, _Symbol, bid, sl, 0.0, "H1 Close Venda + SL60Corpo"))
       {
-         ultimaVelaOperada = tempoVelaM10;
-         velaAbertaPosicao = tempoVelaM10;
-         Print("📈 COMPRA M10 aberta! Ask:", ask, " | CorpoAnt:", DoubleToString(corpoAntPts, 0), " pts | RSI:", DoubleToString(rsi[1], 1));
+         ultimaHoraOperada = tempoHoraAtual;
+         horaAbertaPosicao = tempoHoraAtual;
+         Print("📉 VENDA H1 aberta! Bid:", bid, " > CloseAnt:", closeAnt,
+               " | SL:", sl, " (", DoubleToString(distStop/point, 0), " pts)");
+      }
+      else
+      {
+         tentativasNaHora++;
+         ultimoErroTempo = TimeCurrent();
+         Print("⚠️ Recusa na Venda H1 (Tentativa ", tentativasNaHora, "/", InpMaxTentativasHora, "). Código: ", trade.ResultRetcode());
       }
    }
 }
