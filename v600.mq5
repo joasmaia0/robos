@@ -1,156 +1,191 @@
 //+------------------------------------------------------------------+
-//|                             XAUUSD_H1_Venda_Close_Stop60Corpo.mq5|
-//|                        QG-Python / Bancada Quantitativa MQL5     |
+//|                             Sniper_Velas_Internas_Blindado.mq5   |
+//|                                           Engenheiro Chefe QG    |
 //+------------------------------------------------------------------+
-#property copyright "QG-Python"
-#property version   "1.10"
+#property copyright "Engenheiro Chefe QG - 2026"
+#property version   "2010.00"
 #property strict
 
 #include <Trade\Trade.mqh>
 CTrade trade;
 
-// ==================================================================
-// ⚙️ PAINEL DE PARÂMETROS (XAUUSD H1 | SUBIU > CLOSE -> VENDA | SL 60%)
-// ==================================================================
-input group "=== Gerenciamento e Proteção de Banca ==="
-input double InpLote                = 0.01;      // Volume fixo (Lote)
-input double InpPercStopCorpo       = 60.0;      // Stop Loss = X% do corpo da vela H1 anterior
-input int    InpMaxStopLossPts      = 0;         // Teto máximo de SL em pontos (0 = usa só 60% | ex: 600)
-input int    InpMinCorpoAntPts      = 50;        // Ignora se o corpo da vela H1 anterior for < 50 pts
-input int    InpMaxSpreadPontos     = 30;        // Spread máximo permitido no Ouro ECN (pontos)
-input int    InpMagicNumber         = 20261235;  // Identificador exclusivo do robô
+//====================================================================
+// PARÂMETROS CONFIGURÁVEIS (INÍCIO SINCRONIZADO NA VIRADA DO H6)
+//====================================================================
+input group      "--- GESTÃO FINANCEIRA E DE ORDENS ---"
+input double     InpLotSize            = 0.01;       // Lote fixo em todas as ordens
+input int        InpMaxOrdens          = 12;          // Máximo de ordens abertas (fecha tudo ao atingir)
+input double     InpTargetProfitUSD    = 10.00;      // Meta de lucro líquido por ciclo (US$)
+input double     InpMaxLossUSD         = 10.00;      // Stop Loss máximo por ciclo H6 (US$)
 
-input group "=== Janela de Entrada e Segurança ==="
-input int    InpMaxMinutosEntrada   = 20;        // Entra apenas nos primeiros 20 minutos da hora H1
-input int    InpMaxTentativasHora   = 2;         // Máximo de tentativas na mesma hora se houver recusa
-input int    InpIntervaloErroSeg    = 15;        // Espera (segundos) após eventual falha de envio
+input group      "--- BLINDAGEM DE MERCADO ---"
+input int        InpMaxSpread          = 2500;       // Spread máximo permitido (pontos)
+input bool       InpBloquearFDS        = true;       // Bloquear Sábado e Domingo
+input int        InpHoraInicioSegunda  = 14;         // Hora de liberação na Segunda (Servidor)
+input int        InpHoraFimSexta       = 23;         // Hora de bloqueio na Sexta (Servidor)
+input bool       InpZerarNaSexta       = true;       // Fechar tudo na Sexta no horário limite
 
-// Variáveis globais de controle
-datetime ultimaHoraOperada  = 0;
-datetime horaAbertaPosicao  = 0;
-datetime horaControleErro   = 0;
-datetime ultimoErroTempo    = 0;
-int      tentativasNaHora   = 0;
+ulong    magic = 20261026;
+datetime barra_viva_interna;
+datetime bloco_6h_vante;
+bool     ciclo_encerrado_neste_bloco = true;
 
 //+------------------------------------------------------------------+
-//| Inicialização                                                    |
+//| Inicialização do Robô (Nasce travado até o próximo candle H6)    |
 //+------------------------------------------------------------------+
-int OnInit()
-{
-   trade.SetExpertMagicNumber(InpMagicNumber);
-   trade.SetDeviationInPoints(15);
-   Print("✅ XAUUSD_H1_Venda_Close_Stop60Corpo iniciado! Stop: ", InpPercStopCorpo, "% corpo ant | Magic: ", InpMagicNumber);
-   return(INIT_SUCCEEDED);
-}
+int OnInit() 
+  { 
+   trade.SetExpertMagicNumber(magic); 
+   barra_viva_interna = 0;
+   
+   // Registra o bloco H6 atual e trava até nascer a PRÓXIMA vela de 6 horas!
+   bloco_6h_vante = iTime(_Symbol, PERIOD_H6, 0);
+   ciclo_encerrado_neste_bloco = true;
+   
+   Print("⏳ [QG-MQL5] Sniper V2010 em modo de espera! Aguardando abertura do próximo candle H6 para iniciar!");
+   return(INIT_SUCCEEDED); 
+  }
 
 //+------------------------------------------------------------------+
-//| Verifica se há posição aberta pelo robô                          |
-//+------------------------------------------------------------------+
-bool ExistePosicaoAberta(ulong &ticketPosicao)
-{
-   for(int i = PositionsTotal() - 1; i >= 0; i--)
-   {
-      ulong ticket = PositionGetTicket(i);
-      if(PositionSelectByTicket(ticket))
-      {
-         if(PositionGetString(POSITION_SYMBOL) == _Symbol &&
-            PositionGetInteger(POSITION_MAGIC) == InpMagicNumber)
-         {
-            ticketPosicao = ticket;
-            return(true);
-         }
-      }
-   }
-   return(false);
-}
-
-//+------------------------------------------------------------------+
-//| Loop Principal (Tick a Tick)                                     |
+//| Função Principal a cada Tique                                    |
 //+------------------------------------------------------------------+
 void OnTick()
-{
-   datetime tempoHoraAtual = iTime(_Symbol, PERIOD_H1, 0);
-   if(tempoHoraAtual == 0) return;
-
-   // Reseta contador de tentativas quando vira para nova hora H1
-   if(tempoHoraAtual != horaControleErro)
-   {
-      horaControleErro = tempoHoraAtual;
-      tentativasNaHora = 0;
-   }
-
-   // 1. Se virou para a próxima hora H1 -> encerra a venda automaticamente
-   ulong ticket = 0;
-   if(ExistePosicaoAberta(ticket))
-   {
-      if(tempoHoraAtual != horaAbertaPosicao)
-      {
-         if(trade.PositionClose(ticket))
-            Print("⏱️ Venda H1 encerrada no fechamento do candle.");
-      }
+  {
+   datetime hora_bloco_6h_atual = iTime(_Symbol, PERIOD_H6, 0);
+   datetime hora_vela_atual     = iTime(_Symbol, PERIOD_CURRENT, 0);
+   
+   //====================================================================
+   // ETAPA 1: VIRADA DE 6 HORAS -> DESTRAVA AUTOMATICAMENTE O NOVO CICLO
+   //====================================================================
+   if(bloco_6h_vante != hora_bloco_6h_atual)
+     {
+      bloco_6h_vante = hora_bloco_6h_atual;
+      ciclo_encerrado_neste_bloco = false;
+      Print("🚀 [VIRADA H6 CONFIRMADA] Novo candle de 6 horas nasceu! Gatilhos liberados!");
+     }
+   
+   //====================================================================
+   // ETAPA 2: AUDITORIA DE META (US$ 10), TETO DE 8 ORDENS E STOP US$ 10
+   //====================================================================
+   double lucro_total_ciclo = 0;
+   int total_ordens_ativas = 0;
+   
+   for(int i=PositionsTotal()-1; i>=0; i--)
+     {
+      if(PositionGetSymbol(i) == _Symbol && PositionGetInteger(POSITION_MAGIC) == magic)
+        {
+         lucro_total_ciclo += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
+         total_ordens_ativas++;
+        }
+     }
+     
+   // Fechamento forçado na Sexta-feira à noite
+   MqlDateTime tempo;
+   TimeCurrent(tempo);
+   if(InpZerarNaSexta && tempo.day_of_week == 5 && tempo.hour >= InpHoraFimSexta && total_ordens_ativas > 0)
+     {
+      Print("[SEXTA-FEIRA] Horário limite atingido. Zerando posições para o fim de semana.");
+      FecharTodasPosicoes();
+      ciclo_encerrado_neste_bloco = true;
       return;
-   }
+     }
 
-   // 2. Trava rígida: no máximo 1 venda por hora H1 + blindagem contra recusa
-   if(tempoHoraAtual == ultimaHoraOperada)
-      return;
+   // Verifica Meta de Lucro, Máximo de 8 Ordens ou Stop Loss de US$ 10
+   if(total_ordens_ativas > 0 && !ciclo_encerrado_neste_bloco)
+     {
+      if(lucro_total_ciclo >= InpTargetProfitUSD)
+        {
+         Print("[META ATINGIDA] Lucro líquido de US$ ", DoubleToString(lucro_total_ciclo, 2), "! Retomando no próximo H6.");
+         FecharTodasPosicoes();
+         ciclo_encerrado_neste_bloco = true;
+         return;
+        }
+      else if(total_ordens_ativas >= InpMaxOrdens)
+        {
+         Print("[TETO ATINGIDO] Limite máximo de ", InpMaxOrdens, " ordens simultâneas! Retomando no próximo H6.");
+         FecharTodasPosicoes();
+         ciclo_encerrado_neste_bloco = true;
+         return;
+        }
+      else if(lucro_total_ciclo <= -MathAbs(InpMaxLossUSD))
+        {
+         Print("[STOP LOSS CICLO] Perda de US$ ", DoubleToString(lucro_total_ciclo, 2), ". Retornando automaticamente no próximo H6!");
+         FecharTodasPosicoes();
+         ciclo_encerrado_neste_bloco = true;
+         return;
+        }
+     }
 
-   if(tentativasNaHora >= InpMaxTentativasHora)
-      return;
+   //====================================================================
+   // ETAPA 3: FILTROS DE SEGURANÇA (HORÁRIO E SPREAD)
+   //====================================================================
+   if(!HorarioPermitido()) return;
+   
+   long spread_atual = SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
+   if(spread_atual > InpMaxSpread) return;
 
-   if((TimeCurrent() - ultimoErroTempo) < InpIntervaloErroSeg)
-      return;
+   //====================================================================
+   // ETAPA 4: GATILHOS 2/10 NAS VELAS INTERNAS (COM LOTE FIXO)
+   //====================================================================
+   if(!ciclo_encerrado_neste_bloco && barra_viva_interna != hora_vela_atual)
+     {
+      double maxima_anterior_interna = iHigh(_Symbol, PERIOD_CURRENT, 1);
+      double minima_anterior_interna = iLow(_Symbol, PERIOD_CURRENT, 1);
+      double tamanho_candle          = maxima_anterior_interna - minima_anterior_interna;
+      
+      if(tamanho_candle <= 0) return;
+      
+      double dois_decimos   = (tamanho_candle / 10.0) * 2.0;
+      double gatilho_compra = maxima_anterior_interna - dois_decimos;
+      double gatilho_venda  = minima_anterior_interna + dois_decimos;
+      
+      double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+      double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+      
+      if(ask >= gatilho_compra)
+        {
+         Print("[COMPRA 2/10] Ordem ", (total_ordens_ativas + 1), "/", InpMaxOrdens, " | Lote: ", InpLotSize);
+         if(trade.Buy(InpLotSize, _Symbol, ask, 0, 0, "Sniper 2/10 Buy"))
+            barra_viva_interna = hora_vela_atual;
+        }
+      else if(bid <= gatilho_venda)
+        {
+         Print("[VENDA 2/10] Ordem ", (total_ordens_ativas + 1), "/", InpMaxOrdens, " | Lote: ", InpLotSize);
+         if(trade.Sell(InpLotSize, _Symbol, bid, 0, 0, "Sniper 2/10 Sell"))
+            barra_viva_interna = hora_vela_atual;
+        }
+     }
 
-   // 3. Janela inicial: apenas nos primeiros 20 minutos da hora H1
-   int segDecorridos = (int)(TimeCurrent() - tempoHoraAtual);
-   if(segDecorridos > (InpMaxMinutosEntrada * 60))
-      return;
+   Comment("🟢 [SNIPER VELAS INTERNAS V2010 - SINCRONIZADO H6]\n",
+           "Status Ciclo: ", (ciclo_encerrado_neste_bloco ? "⏳ AGUARDANDO PRÓXIMO CANDLE DE 6H (H6)" : "⚡ CICLO ATIVO NA PISTA"), "\n",
+           "Ordens Ativas: ", total_ordens_ativas, " / ", InpMaxOrdens, " | Flutuante: US$ ", DoubleToString(lucro_total_ciclo, 2));
+  }
 
-   // 4. Filtro de Spread máximo
-   if(SymbolInfoInteger(_Symbol, SYMBOL_SPREAD) > InpMaxSpreadPontos)
-      return;
+bool HorarioPermitido()
+  {
+   MqlDateTime tempo;
+   TimeCurrent(tempo);
+   
+   if(InpBloquearFDS && (tempo.day_of_week == 0 || tempo.day_of_week == 6))
+      return false;
+      
+   if(tempo.day_of_week == 1 && tempo.hour < InpHoraInicioSegunda)
+      return false;
+      
+   if(tempo.day_of_week == 5 && tempo.hour >= InpHoraFimSexta)
+      return false;
+      
+   return true;
+  }
 
-   // 5. Calcula o tamanho do corpo da vela H1 anterior (índice 1)
-   double openAnt  = iOpen(_Symbol, PERIOD_H1, 1);
-   double closeAnt = iClose(_Symbol, PERIOD_H1, 1);
-   double point    = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
-
-   double corpoAnt    = MathAbs(closeAnt - openAnt);
-   double corpoAntPts = corpoAnt / point;
-
-   if(corpoAntPts < InpMinCorpoAntPts)
-      return;
-
-   // 6. Gatilho: no início da hora H1, preço subiu acima do Close anterior -> VENDA (Sell)
-   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-
-   if(ask > closeAnt)
-   {
-      double distStop = corpoAnt * (InpPercStopCorpo / 100.0);
-      if(InpMaxStopLossPts > 0 && distStop > (InpMaxStopLossPts * point))
-         distStop = InpMaxStopLossPts * point;
-
-      // Garante distância mínima exigida pela corretora (Stops Level)
-      long stopLevelPts = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL);
-      if(distStop < (stopLevelPts + 10) * point)
-         distStop = (stopLevelPts + 10) * point;
-
-      double sl = NormalizeDouble(bid + distStop, _Digits);
-
-      if(trade.Sell(InpLote, _Symbol, bid, sl, 0.0, "H1 Close Venda + SL60Corpo"))
-      {
-         ultimaHoraOperada = tempoHoraAtual;
-         horaAbertaPosicao = tempoHoraAtual;
-         Print("📉 VENDA H1 aberta! Bid:", bid, " > CloseAnt:", closeAnt,
-               " | SL:", sl, " (", DoubleToString(distStop/point, 0), " pts)");
-      }
-      else
-      {
-         tentativasNaHora++;
-         ultimoErroTempo = TimeCurrent();
-         Print("⚠️ Recusa na Venda H1 (Tentativa ", tentativasNaHora, "/", InpMaxTentativasHora, "). Código: ", trade.ResultRetcode());
-      }
-   }
-}
-//+------------------------------------------------------------------+
+void FecharTodasPosicoes()
+  {
+   for(int i=PositionsTotal()-1; i>=0; i--)
+     {
+      if(PositionGetSymbol(i) == _Symbol && PositionGetInteger(POSITION_MAGIC) == magic)
+        {
+         ulong ticket = PositionGetInteger(POSITION_TICKET);
+         trade.PositionClose(ticket);
+        }
+     }
+  }
