@@ -4,3 +4,5 @@ python -m http.server 8080
 netsh advfirewall firewall delete rule name="TempHTTP"
 
 curl -H "X-Vps-Token: joas_contabo_2026_seguro" -F "arquivo=@C:\RoboIQ\operacoes_fundo_saldo_11_m1.csv" https://correnet.com.br/api/vps-csv
+
+dir C:\RoboIQ\*.csv
