@@ -1,3 +1,3 @@
-pip install https://github.com/iqoptionapi/iqoptionapi/archive/refs/heads/master.zip
+pip install websocket-client==0.56.0
 
-pip install https://github.com/Lu-Yi-Hsun/iqoptionapi/archive/refs/heads/master.zip
+python C:\RoboIQ\robo_fundo11.py
