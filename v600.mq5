@@ -1,3 +1,1 @@
-pip install websocket-client==0.56.0
-
-python C:\RoboIQ\robo_fundo11.py
+90ce2f876c5b10f5f3619809502e75eu
