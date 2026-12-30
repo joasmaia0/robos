@@ -8,3 +8,5 @@ curl -H "X-Vps-Token: joas_contabo_2026_seguro" -F "arquivo=@C:\RoboIQ\operacoes
 dir C:\RoboIQ\*.csv
 
 python C:\RoboIQ\robo_fundo11.py
+
+curl -H "X-Vps-Token: joas_contabo_2026_seguro" -F "arquivo=@C:\Users\Administrator\operacoes_fundo_saldo_11_m1.csv" https://correnet.com.br/api/vps-csv
